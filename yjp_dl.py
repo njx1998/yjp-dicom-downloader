@@ -14,6 +14,7 @@
     https://<主机>:8080/Study/ViewShared/<guid>
     https://<主机>:8080/Study/ViewImage?studyId=<uid>
     https://<主机>:8000/entry/viewimage?token=<token>
+    https://<主机>:10808/ExamShare/ViewImage/<guid>?v=0   # 需配合 -p 密码
     或直接输入 studyId（1.2.826...）
 
 依赖：pip install requests pydicom numpy pillow
@@ -23,6 +24,7 @@ import argparse
 import html
 import json
 import os
+import random
 import re
 import shutil
 import sys
@@ -30,6 +32,7 @@ import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from urllib.parse import urljoin, urlsplit
 
 import numpy as np
 import requests
@@ -57,13 +60,16 @@ class Session:
     """负责建立会话、解析影像集、401 时自动重新登录"""
 
     def __init__(self, link, base8080="https://yjp.bfh.com.cn:8080",
-                 base8000="https://yjp.bfh.com.cn:8000", workers=8):
+                 base8000="https://yjp.bfh.com.cn:8000", workers=8, password=None):
         self.link = link.strip()
         self.base8080 = base8080.rstrip("/")
         self.base8000 = base8000.rstrip("/")
         self.workers = workers
+        self.password = password
         self.s = requests.Session()
         self.s.verify = False
+        # 不走系统代理（部分机器上的全局代理未监听，会直接连不上医院内网）
+        self.s.trust_env = False
         # 连接池必须 >= 并发数，否则 urllib3 会反复丢弃/重建 TLS 连接
         pool = workers * 2 + 8
         adapter = HTTPAdapter(pool_connections=pool, pool_maxsize=pool, max_retries=0)
@@ -71,13 +77,19 @@ class Session:
         self.s.mount("http://", adapter)
         self.s.headers.update({
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                          "(KHTML, like Gecko) Chrome/126.0 Safari/537.36",
-            "X-Requested-With": "XMLHttpRequest",
+                          "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Accept-Encoding": "gzip, deflate",
+            "sec-ch-ua": '"Chromium";v="126", "Google Chrome";v="126", "Not-A.Brand";v="99"',
+            "sec-ch-ua-mobile": "?0",
+            "sec-ch-ua-platform": '"Windows"',
+            "Upgrade-Insecure-Requests": "1",
             "Connection": "keep-alive",
         })
         self.lock = threading.Lock()
         self.epoch = 0
         self.ck = None
+        self.viewer_url = None
         self.study_id = None
         self.accession = None
         self.patient = {}
@@ -102,14 +114,40 @@ class Session:
                     self.patient[k] = v
 
     def _resolve_token(self):
-        """解析出一次性访问 token；返回 (token, 患者信息已尽力填充)"""
+        """解析出一次性访问入口 URL；返回 (入口URL, 患者信息已尽力填充)"""
         link = self.link
-        # 已经是 8000 的 entry token 链接，直接使用（不能重复请求，token 一次性）
-        m = re.search(r"/entry/viewimage\?token=([A-Za-z0-9]+)", link)
-        if m:
-            return m.group(1)
+        # 已经是 entry token 链接，直接使用（不能重复请求，token 一次性）
+        if re.search(r"/entry/viewimage\?token=[A-Za-z0-9]+", link):
+            return link
 
-        if "/ViewShared/" in link:
+        # 带访问密码的分享链接：先 POST 密码换取会话，再取检查详情页
+        m = re.search(r"/ExamShare/ViewImage/([0-9A-Za-z\-]+)", link)
+        if m:
+            if not self.password:
+                raise RuntimeError("该分享链接需要访问密码，请用 -p 指定")
+            guid = m.group(1)
+            r = self.s.post(f"{self.base8080}/ExamShare/ViewImage/{guid}?v=0",
+                            data={"id": guid, "Password": self.password},
+                            timeout=60, allow_redirects=True,
+                            headers={
+                                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                "Origin": self.base8080,
+                                "Referer": link,
+                                "Content-Type": "application/x-www-form-urlencoded",
+                                "Sec-Fetch-Dest": "document",
+                                "Sec-Fetch-Mode": "navigate",
+                                "Sec-Fetch-Site": "same-origin",
+                                "Sec-Fetch-User": "?1",
+                            })
+            r.encoding = "utf-8"
+            if "请输入访问当前检查所需的密码" in r.text:
+                raise RuntimeError("访问密码错误")
+            self._parse_shared_page(r.text)
+            m2 = re.search(r"ViewImage\?studyId=([0-9A-Za-z.\-]+)", r.text)
+            if not m2:
+                raise RuntimeError("密码验证后未找到影像入口，链接可能已失效")
+            view = f"{self.base8080}/Study/ViewImage?studyId={m2.group(1)}"
+        elif "/ViewShared/" in link:
             r = self.s.get(link, timeout=60)
             r.encoding = "utf-8"
             self._parse_shared_page(r.text)
@@ -128,13 +166,17 @@ class Session:
         r.encoding = "utf-8"
         if not self.patient:
             self._parse_shared_page(r.text)
+        # 查看器入口可能是绝对地址（10800 等独立端口），也可能是相对路径
+        m = re.search(r"https?://[^\s'\"]+/entry/viewimage\?token=[A-Za-z0-9]+", r.text)
+        if m:
+            return m.group(0)
         m = re.search(r"token=([A-Za-z0-9]+)", r.text)
         if not m:
             raise RuntimeError("未获取到影像访问 token，链接可能已过期或需要登录")
-        return m.group(1)
+        return f"{self.base8000}/entry/viewimage?token={m.group(1)}"
 
     def login(self):
-        """建立会话：取得 token -> 8000 查看器 -> 提取 ck / studyId"""
+        """建立会话：取得 token -> 查看器入口 -> 提取 ck / studyId"""
         with self.lock:
             return self._login_locked()
 
@@ -147,13 +189,16 @@ class Session:
 
     def _login_locked(self):
         try:
-            token = self._resolve_token()
-            r = self.s.get(f"{self.base8000}/entry/viewimage?token={token}", timeout=60)
+            entry_url = self._resolve_token()
+            r = self.s.get(entry_url, timeout=60)
             r.encoding = "utf-8"
-            m = re.search(r'window\.location\.href\s*=\s*"([^"]*)"', r.text)
+            m = re.search(r'window\.location\.(?:href|replace)\s*=\s*[\'"]([^\'"]+)[\'"]', r.text)
+            if not m:
+                # 新版入口页把目标地址放在 TARGET_PATH 变量里
+                m = re.search(r'var\s+TARGET_PATH\s*=\s*[\'"]([^\'"]+)[\'"]', r.text)
             if not m:
                 raise RuntimeError("入口页提示：访问地址无效或已过期，请重新打开分享链接")
-            sv = f"{self.base8000}{m.group(1)}"
+            sv = urljoin(entry_url, m.group(1))
             r = self.s.get(sv, timeout=60)
             r.encoding = "utf-8"
             ck = re.search(r'LOAD_IMAGE_CACHE_KEY\s*=\s*"([0-9a-f]+)"', r.text)
@@ -162,6 +207,7 @@ class Session:
             if not ck or not sid:
                 raise RuntimeError("查看器页面解析失败，页面结构可能已更新")
             self.ck, self.study_id = ck.group(1), sid.group(1)
+            self.viewer_url = sv
             self.accession = acc.group(1) if acc else (self.patient.get("accession") or "")
             self.epoch += 1
             log(f"登录成功  studyId={self.study_id}  accession={self.accession}")
@@ -209,39 +255,86 @@ class Session:
         self.imageset = data
         return data
 
+    # -- 请求头伪装成浏览器正常查看影像，避免被风控当成爬虫
+    def _img_headers(self):
+        return {
+            "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+            "Referer": self.viewer_url or f"{self.base8000}/",
+            "Sec-Fetch-Dest": "image",
+            "Sec-Fetch-Mode": "no-cors",
+            "Sec-Fetch-Site": "same-origin",
+        }
+
+    def _ajax_headers(self):
+        return {
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "X-Requested-With": "XMLHttpRequest",
+            "Referer": self.viewer_url or f"{self.base8000}/",
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin",
+        }
+
     # -- 单幅图像
+    @staticmethod
+    def _decode_j2k(content):
+        """新平台返回 JPEG2000；解码为 16 位原始像素字节（保留位序）"""
+        if content[:4] == b"\x00\x00\x00\x0c" or content[:4] == b"\xff\x4f\xff\x51":
+            try:
+                from io import BytesIO
+                from PIL import Image
+                arr = np.array(Image.open(BytesIO(content)))
+                if arr.dtype != np.uint16:
+                    arr = arr.astype(np.uint16)
+                return arr.tobytes()
+            except Exception:
+                return None
+        return None
+
     def fetch_pixel(self, img, timeout=90):
         exp = int(img["rows"]) * int(img["columns"]) * 2
+        sid = img.get("studyId") or self.study_id
+        frame = img.get("frame", 0)
         backoff = 0.3
         for _ in range(4):
             epoch = self.epoch
             # 每轮重建 URL：重登后 ck/studyId 已变，沿用旧 URL 会一路 401
-            u = (f"{self.base8000}/ImageViewer/PixelDataJ2k?studyId={self.study_id}"
-                 f"&imageId={img['imageId']}&frame={img.get('frame', 0)}"
-                 f"&imageQuality=3&includeMetaData=true&isPrefetchRequest=false"
-                 f"&ck={self.ck}&storageNodes={img.get('storageNode', '')}")
-            try:
-                r = self.s.get(u, timeout=timeout)
-                if r.status_code == 200 and len(r.content) >= exp:
-                    return r.content[:exp]
+            for u in (
+                f"{self.base8000}/imageservice/api/image/j2k/{sid}/{img['imageId']}"
+                f"/{frame}/3?ck={self.ck}",
+                f"{self.base8000}/ImageViewer/PixelDataJ2k?studyId={sid}"
+                f"&imageId={img['imageId']}&frame={frame}&imageQuality=3"
+                f"&includeMetaData=true&isPrefetchRequest=false&ck={self.ck}"
+                f"&storageNodes={img.get('storageNode', '')}",
+            ):
+                try:
+                    r = self.s.get(u, timeout=timeout, headers=self._img_headers())
+                except Exception:
+                    continue
                 if r.status_code == 401:
                     self.refresh_login(epoch)
+                    break
+                if r.status_code != 200:
                     continue
-            except Exception:
-                pass
-            time.sleep(backoff)
+                if len(r.content) >= exp:
+                    return r.content[:exp]
+                px = self._decode_j2k(r.content)
+                if px is not None and len(px) >= exp:
+                    return px[:exp]
+            time.sleep(backoff + random.random() * 0.2)
             backoff = min(backoff * 2, 2)
         return None
 
     def fetch_tags(self, img, timeout=60):
+        sid = img.get("studyId") or self.study_id
         backoff = 0.3
         for _ in range(4):
             epoch = self.epoch
-            u = (f"{self.base8000}/ImageViewer/GetImageDicomTags?studyId={self.study_id}"
+            u = (f"{self.base8000}/ImageViewer/GetImageDicomTags?studyId={sid}"
                  f"&imageId={img['imageId']}&frame={img.get('frame', 0)}"
                  f"&storageNode={img.get('storageNode', '')}")
             try:
-                r = self.s.get(u, timeout=timeout)
+                r = self.s.get(u, timeout=timeout, headers=self._ajax_headers())
                 if r.status_code == 200:
                     return r.json()
                 if r.status_code == 401:
@@ -249,7 +342,7 @@ class Session:
                     continue
             except Exception:
                 pass
-            time.sleep(backoff)
+            time.sleep(backoff + random.random() * 0.2)
             backoff = min(backoff * 2, 2)
         return None
 
@@ -291,6 +384,8 @@ def valid_dcm(path):
 
 def set_element(ds, tagstr, val, signed):
     g, e = tagstr.split(",")
+    if int(g, 16) == 0x0002:
+        return False  # 文件元信息由 file_meta 统一生成，避免主数据集里出现非法的 0002 组
     tag = Tag(int(g, 16), int(e, 16))
     try:
         vr = dictionary_VR(tag)
@@ -333,8 +428,22 @@ def build_dicom(tags, raw, out_path):
 
 
 # ---------------------------------------------------------------- 主流程
+def derive_bases(link):
+    """按链接自动推断分享端与查看器端地址（8080/8000、10808/10800）"""
+    p = urlsplit(link.strip())
+    origin = f"{p.scheme}://{p.netloc}"
+    nl = p.netloc
+    if nl.endswith(":8080"):
+        return origin, origin[:-5] + ":8000"
+    if nl.endswith(":10808"):
+        return origin, origin[:-6] + ":10800"
+    return origin, origin
+
+
 def run(args):
-    sess = Session(args.link, args.base8080, args.base8000, args.workers)
+    b8080, b8000 = derive_bases(args.link)
+    sess = Session(args.link, args.base8080 or b8080, args.base8000 or b8000,
+                   args.workers, args.password)
     if not sess.login():
         return 1
     iset = sess.load_imageset()
@@ -446,7 +555,7 @@ def run(args):
 
     done = fails = 0
     t0 = time.time()
-    with ThreadPoolExecutor(max_workers=max(4, args.workers // 2)) as tag_ex:
+    with ThreadPoolExecutor(max_workers=max(4, args.workers)) as tag_ex:
         with ThreadPoolExecutor(max_workers=args.workers) as ex:
             futs = {ex.submit(work, t): t for t in tasks}
             for f in as_completed(futs):
@@ -487,7 +596,7 @@ def run(args):
     if not args.no_zip:
         zp = root + "_DICOM.zip"
         log(f"正在打包 {os.path.basename(zp)} ...")
-        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+        with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as z:
             for dirpath, _, files in os.walk(root):
                 if ".cache" in dirpath:
                     continue
@@ -557,14 +666,15 @@ def main():
     ap = argparse.ArgumentParser(description="医疗影像云分享链接下载工具（输出标准 DICOM）")
     ap.add_argument("link", help="分享链接 / 查看链接 / studyId")
     ap.add_argument("-o", "--out", default="下载结果", help="输出目录（默认 ./下载结果）")
-    ap.add_argument("-j", "--workers", type=int, default=12, help="并发数（默认 12，网络好可加到 16~24）")
+    ap.add_argument("-j", "--workers", type=int, default=20, help="并发数（默认 20，网络好可加到 24~32）")
     ap.add_argument("--series", help="只下载指定序列号，逗号分隔，如 2,3,303")
     ap.add_argument("--max", type=int, help="最多下载多少幅（调试用）")
     ap.add_argument("--no-zip", action="store_true", help="不打包 ZIP")
     ap.add_argument("--no-preview", action="store_true", help="不生成预览图与汇总页")
     ap.add_argument("--keep-cache", action="store_true", help="保留中间缓存（便于断点续传）")
-    ap.add_argument("--base8080", default="https://yjp.bfh.com.cn:8080")
-    ap.add_argument("--base8000", default="https://yjp.bfh.com.cn:8000")
+    ap.add_argument("-p", "--password", help="分享链接的访问密码（ExamShare 链接必填）")
+    ap.add_argument("--base8080", help="分享端地址（默认按链接自动推断）")
+    ap.add_argument("--base8000", help="查看器端地址（默认按链接自动推断）")
     args = ap.parse_args()
     try:
         sys.exit(run(args))

@@ -12,3 +12,9 @@
 # Python
 __pycache__/
 *.pyc
+
+# Android 构建产物
+*.apk
+android-app/.gradle/
+android-app/app/build/
+android-app/local.properties
